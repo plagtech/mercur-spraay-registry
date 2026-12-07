@@ -1,0 +1,230 @@
+{
+  "$schema": "https://registry.mercurjs.com/registry.json",
+  "name": "@plagtech",
+  "homepage": "https://plagtech.net",
+  "items": [
+    {
+      "name": "spraay-payout",
+      "title": "Spraay Payout",
+      "author": "Plagtech",
+      "description": "Noncustodial seller payouts in USDC on Base via Spraay batch transactions (Mercur 2.4). Includes a payout provider, batch module with migration, order-payout, aggregation and settlement jobs, admin API routes, and an admin dashboard.",
+      "dependencies": [
+        "viem@^2.21.0"
+      ],
+      "registryDependencies": [],
+      "docs": "## Spraay Payout Block\n\nNoncustodial seller payouts in **USDC on Base**, batched up to 200 recipients per transaction through the [Spraay](https://spraay.app) batch contract (`0x1646452F98E36A3c9Cfc3eDD8868221E207B5eEC`). Neither Spraay nor Mercur holds funds or private keys: the marketplace treasury signs every batch in its own wallet, the server verifies and broadcasts the signed transaction, and payouts are marked `paid` only after settlement is verified on chain (10 confirmations).\n\nRequires **Mercur 2.4.x** (tested on 2.4.1, which ships Medusa 2.22.3). Run every command below from your API workspace (`packages/api` in a `create-mercur-app` project).\n\n### What gets installed\n\n| Path | Purpose |\n|---|---|\n| `src/providers/payout-spraay/` | Mercur 2.4 payout provider (`identifier: \"spraay\"`), chain helpers, Spraay gateway client |\n| `src/modules/spraay-batch/` | `spraay_batch` / `spraay_batch_item` models, service, `spraay.sign` permission, migration |\n| `src/jobs/spraay-order-payouts.ts` | Every 5 min: runs core's `createOrderPayoutsWorkflow` for orders of sellers with a payout account |\n| `src/jobs/spraay-batch-aggregation.ts` | Every 15 min: claims 2..200 queued (`processing`) Spraay payouts into one batch |\n| `src/jobs/spraay-settlement-reconciler.ts` | Every 5 min: verifies broadcast batches on chain, marks payouts paid, expires/releases batches |\n| `src/api/admin/spraay/` | Admin API routes (batches, preflight, trigger, payout hold/release) + `adminSpraayMiddlewares` |\n| admin app: `routes/spraay/`, `lib/spraay/`, `components/spraay/` | Admin dashboard: batch list, detail, prepare/sign/cancel, per-recipient hold/release, treasury preflight |\n| admin app: `i18n/spraay.en.json` | English strings for the dashboard (merge into your admin i18n) |\n| admin app: `spraay-permissions.d.ts` | Adds `spraay.sign` to the dashboard SDK permission keys |\n\n### 1. Dependencies\n\nThe CLI adds `viem` to your **project root** `package.json`. Also add it to the API workspace, or a production `medusa build` of the API package won't declare it:\n\n```bash\ncd packages/api\nbun add viem@^2.21.0\n```\n\n### 2. Register the module and provider in `medusa-config.ts`\n\nThe Spraay provider refuses to boot without a treasury address, so only override the core payout module when one is configured:\n\n```ts\nmodules: [\n  // ...\n  ...(process.env.SPRAAY_TREASURY_ADDRESS\n    ? [\n        {\n          resolve: \"@mercurjs/core/modules/payout\",\n          options: {\n            providers: [\n              {\n                resolve: \"./src/providers/payout-spraay\",\n                id: \"spraay\",\n                options: {\n                  rpcUrl: process.env.SPRAAY_RPC_URL,\n                  treasuryAddress: process.env.SPRAAY_TREASURY_ADDRESS,\n                  gatewayBaseUrl: process.env.SPRAAY_GATEWAY_URL,\n                },\n              },\n            ],\n          },\n        },\n      ]\n    : []),\n  {\n    resolve: \"./src/modules/spraay-batch\",\n  },\n]\n```\n\nThe Mercur payout module accepts **exactly one provider**, so enabling Spraay replaces any other payout provider (e.g. Stripe Connect).\n\n### 3. Environment variables\n\n```\n# Required\nSPRAAY_RPC_URL=https://mainnet.base.org            # Base mainnet RPC: reads, nonce pinning, broadcasting\nSPRAAY_TREASURY_ADDRESS=0xYourTreasuryWallet       # The wallet that signs batches (address only, never a key)\n\n# Optional\nSPRAAY_GATEWAY_URL=https://gateway.spraay.app      # Default shown\n```\n\nNo private key is ever configured on the server.\n\n### 4. Middlewares\n\nAdd the Spraay admin middlewares to `src/api/middlewares.ts`:\n\n```ts\nimport { defineMiddlewares } from \"@medusajs/medusa\"\nimport { adminSpraayMiddlewares } from \"./admin/spraay/middlewares\"\n\nexport default defineMiddlewares({\n  routes: [...adminSpraayMiddlewares],\n})\n```\n\nIf you already have a `middlewares.ts`, spread `adminSpraayMiddlewares` into your existing `routes` array.\n\n### 5. Database migrations\n\nThe block ships its migration (`src/modules/spraay-batch/migrations/Migration20261013000000.ts`). Do **not** run `db:generate`; apply it:\n\n```bash\nbunx medusa db:migrate\n```\n\n(`npx medusa` fails in bun-managed Mercur projects with \"could not determine executable to run\".)\n\n### 6. Run codegen\n\nRegenerate the typed API client so the admin dashboard sees the `/admin/spraay/*` routes:\n\n```bash\nnpx @mercurjs/cli@latest codegen\n```\n\n### 7. Admin dashboard\n\n- The batch list registers itself in the admin sidebar at `/spraay` (route `config` in `routes/spraay/page.tsx`).\n- The hooks import `client` from the admin app's `lib/client.ts`, which `create-mercur-app` already provides.\n- Merge `i18n/spraay.en.json` into your admin translations (copy its top-level `spraay` key into `src/i18n/en.json`).\n- `spraay-permissions.d.ts` must stay inside the admin app's TypeScript `include` (it does by default) so `spraay.sign` is a known permission key.\n\n### 8. Configure a permissions module (required to sign)\n\n`spraay.sign` **fails closed**. Core's `requirePermission` allows every request when no permissions module is configured; the sign route does not, so **nobody can sign until a permissions module grants `spraay.sign:edit`**. Mercur 2.4 does not ship one. A minimal module that grants admins everything but lets only listed users sign:\n\n```ts\n// src/modules/treasury-permissions/service.ts\nimport type { IPermissionResolver, PermissionActor, PermissionDefinition, PermissionMap } from \"@mercurjs/types\"\nimport { grantAll } from \"@mercurjs/core/permissions/registry\"\n\nexport default class TreasuryPermissionsService implements IPermissionResolver {\n  protected readonly signers: Set<string>\n  constructor(_: unknown, options: { signerUserIds?: string[] } = {}) {\n    this.signers = new Set(options.signerUserIds ?? [])\n  }\n  async resolvePermissions(actor: PermissionActor, catalog: PermissionDefinition[]): Promise<PermissionMap> {\n    const permissions = grantAll(catalog)\n    if (!(actor.surface === \"admin\" && this.signers.has(actor.actor_id))) delete permissions[\"spraay.sign\"]\n    return permissions\n  }\n}\n\n// src/modules/treasury-permissions/index.ts\nimport { Module } from \"@medusajs/framework/utils\"\nimport { PERMISSIONS_MODULE } from \"@mercurjs/types\"\nimport TreasuryPermissionsService from \"./service\"\nexport default Module(PERMISSIONS_MODULE, { service: TreasuryPermissionsService })\n```\n\n```ts\n// medusa-config.ts, in modules:\n{\n  resolve: \"./src/modules/treasury-permissions\",\n  options: { signerUserIds: (process.env.SPRAAY_SIGNER_USER_IDS ?? \"\").split(\",\").filter(Boolean) },\n},\n```\n\nReplace it with your own role model in production; it governs every admin and vendor permission, not only Spraay's.\n\n| Route | Permission |\n|---|---|\n| `GET /admin/spraay/batches`, `GET /admin/spraay/batches/:id`, `GET /admin/spraay/preflight` | `payouts:view` |\n| `POST /admin/spraay/batches/:id/prepare`, `.../cancel`, `POST /admin/spraay/trigger` | `payouts:edit` |\n| `POST /admin/spraay/payouts/:id/hold`, `POST /admin/spraay/payouts/:id/release` | `payouts:edit` |\n| `POST /admin/spraay/batches/:id/sign` | `spraay.sign:edit` |\n\n### Seller payout accounts\n\nA Spraay payout account is a Base wallet; there is no hosted onboarding or KYC. A seller member creates it through the vendor API (or the vendor panel) with their wallet address:\n\n```http\nPOST /vendor/payout-accounts\nAuthorization: Bearer <member token from POST /auth/member/emailpass>\nx-seller-id: <seller id>\n\n{ \"data\": { \"wallet_address\": \"0xSellerWallet\" } }\n```\n\nThe account is `active` immediately. A missing or invalid `wallet_address` is rejected with HTTP 400 and no account is created.\n\n### How orders become payouts\n\nMercur 2.4 core ships the payout workflows but **no scheduler**. The block's `spraay-order-payouts` job runs `createOrderPayoutsWorkflow` every 5 minutes for orders whose seller has a payout account and that have no payout yet (or one that is `on_hold`/`failed`). Core pays an order once it is **fulfilled and its payment is captured**. With a payment provider that only authorizes (such as `pp_system_default`), capture the payment from the admin order page; Mercur then splits the captured cart payment across the seller orders.\n\nThe provider queues each payout and returns `processing`; Spraay state is kept under `payout.data.provider` (`wallet_address`, `batch_id`, `tx_hash`, ...). The reconciler moves each payout to `paid` through Mercur's `process-payout-for-webhook` workflow after on-chain verification. A payout already queued (`processing`) can't be retried from the admin, so it is never queued twice.\n\n### Holding a payout out of batching\n\nA Spraay batch is one transaction, so one recipient that can't be paid reverts it for everyone. The batch detail page has a row menu next to each recipient:\n\n- **Hold payout** (`POST /admin/spraay/payouts/:id/hold`, optional `{ \"reason\": \"...\" }`) puts the payout in Mercur's own `on_hold` status. The hold is recorded under `payout.data.provider.hold` (who, when, why, and the wallet it was queued with), and the reason is shown in core's `status_detail`. A held payout is skipped by aggregation and by the order-payout job, so nothing requeues it by itself. It can be held while it is queued, or while its batch is still `assembling` (no transaction exists yet): that batch is then canceled and its other payouts go back to the queue for the next batch. A payout whose batch has a prepared or broadcast transaction can't be held, because that transaction could still pay it. Wait until the batch settles, fails or releases its payouts.\n- **Release to queue** (`POST /admin/spraay/payouts/:id/release`) runs core's retry workflow. Core re-decides the payout from its order and the provider queues it again with the wallet now on the seller's payout account. Release is refused while the account still has the wallet the payout was held with. Mercur 2.4 has no route to edit a payout account, so an operator first updates `payout_account.data.wallet_address` in the database to the seller's new wallet, then releases the payout. If the old wallet can receive USDC again, pass `{ \"allow_same_wallet\": true }` instead (**Release anyway** in the menu).\n\nCore's own `POST /admin/payouts/:id/retry` also requeues a held payout, but without the wallet check.\n\n### Currency rule\n\nPayouts must have `currency_code` **`usdc`** or **`usd`**:\n\n- `usd` is a **label mapping, not an exchange rate**: a 12.50 USD payout is paid as exactly 12.50 USDC, with no conversion or price lookup. The marketplace carries any USD/USDC peg difference.\n- Medusa has **no `usdc` currency** by default. To sell in USDC, create one (`code: \"usdc\"`, e.g. `decimal_digits: 2`) with the currency module's `createCurrencies`, add it to the store's supported currencies, and give it a region, offer prices and shipping prices.\n- Any other currency aborts the payout (final). A seller account without a valid wallet fails the payout in a retryable way. Mercur 2.4 has no route to edit a payout account, so an operator updates `payout_account.data.wallet_address` in the database, then retries the payout from the admin (or lets the next job run pick it up).\n\n### Treasury preflight\n\nBefore signing, the treasury needs ETH for gas, USDC for the batch plus the 0.3% protocol fee, and a USDC allowance for the Spraay contract. `GET /admin/spraay/preflight` (and the dashboard's preflight card) reports all three.\n\n### Batch lifecycle\n\n`assembling → awaiting_signature → broadcasting → confirming → settled`, or `failed`, `expired` (24h signing window), `canceled`. Payouts are released for rebatching only when the batch's transaction provably can no longer execute (it reverted, or the pinned treasury nonce was consumed by a non-matching transaction). Released payouts go back into the queue and join the next batch. A wallet \"speed up\" of the same call is detected and settled rather than paid twice.\n\n### Known limitations\n\n- **Base mainnet and USDC only.** No other chains or tokens.\n- **One undeliverable wallet fails its batch.** A Spraay batch is a single transaction, so if one seller wallet can't receive USDC (for example an address on USDC's blocklist), the transaction reverts and no one in that batch is paid. Mercur doesn't detect which recipient caused it. The reverted batch releases its payouts, and they would be batched again with the same wallet. An admin holds that payout from the batch detail page (see *Holding a payout out of batching*), and the next batch pays everyone else. Once the seller has a working wallet, an operator updates `payout_account.data.wallet_address` in the database (Mercur 2.4 has no route to edit a payout account), then releases the payout, and it is paid in a later batch. Each reverted attempt still costs the treasury gas.\n- **Gateway fees (x402) are not paid automatically.** `POST /api/v1/batch/execute` on the Spraay gateway costs $0.02 per call via x402/MPP. The gateway client raises `SpraayGatewayPaymentRequiredError` on HTTP 402 and the batch stays `assembling`. The block constructs the gateway client in exactly one place: the batch prepare route, `src/api/admin/spraay/batches/[batchId]/prepare/route.ts`, in the statement `const gateway = new SpraayGatewayClient({ baseUrl: getGatewayBaseUrl() });`. To pay the fee, pass a payment-capable fetch there: `new SpraayGatewayClient({ baseUrl: getGatewayBaseUrl(), fetch: yourX402Fetch })`. Where the payer key behind that fetch lives is a deployment decision.\n- **Single payout provider.** Enabling Spraay replaces any other payout provider in the core payout module.\n- **Manual signing.** The operator signs the exact signing request in the treasury wallet outside Mercur and pastes the raw signed transaction into the dashboard.\n- **Batch size 2..200.** A single queued payout waits until a second one arrives.\n- **No reversals.** On-chain payouts to a seller wallet cannot be pulled back; `reversePayout` aborts with a final error and the reversal must be settled with the seller outside Mercur.\n- **Wallet changes.** Mercur allows one payout account per seller and has no route to edit its data, so changing a seller's wallet is an operator database change (`payout_account.data.wallet_address`). Payouts already queued keep the wallet they were queued with; hold and release a queued payout to move it to the new wallet.\n- **Windows + path aliases.** `@mercurjs/cli` 2.4.1 on Windows flattens admin files into one folder when `blocks.json` aliases go through tsconfig paths (e.g. `\"admin\": \"@/admin\"`). Keep the plain-path aliases `create-mercur-app` generates (`\"admin\": \"apps/admin/src\"`).\n- **CommonJS backend.** The provider loads viem through `providers/payout-spraay/viem.ts` (CommonJS `require`, types from viem's declarations) so `medusa build` type-checks under Mercur's `Node16` settings. Keep imports of viem going through that file.",
+      "files": [
+        {
+          "path": "spraay-payout/providers/payout-spraay/amounts.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/chain/abi.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/chain/calldata.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/chain/chain-reader.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/chain/constants.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/chain/signed-transaction.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/chain/verify-settlement.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/gateway/spraay-gateway.client.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/index.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/payout-data.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/services/spraay-payout.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/providers/payout-spraay/viem.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/db.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/hold.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/index.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/migrations/Migration20261013000000.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/models/index.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/models/spraay-batch-item.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/models/spraay-batch.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/permissions.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/runtime.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/service.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/modules/spraay-batch/types.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/jobs/spraay-batch-aggregation.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/jobs/spraay-order-payouts.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/jobs/spraay-settlement-reconciler.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/batches/[batchId]/cancel/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/batches/[batchId]/prepare/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/batches/[batchId]/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/batches/[batchId]/sign/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/batches/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/middlewares.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/preflight/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/trigger/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/payouts/[payoutId]/hold/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/payouts/[payoutId]/release/route.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/api/admin/spraay/validators.ts",
+          "type": "registry:api"
+        },
+        {
+          "path": "spraay-payout/admin/components/spraay/preflight-section.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/i18n/spraay.en.json",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/lib/spraay/api.ts",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/lib/spraay/format.ts",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/lib/spraay/status.ts",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/lib/spraay/use-cancel-batch-action.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/routes/spraay/[batchId]/@sign/page.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/routes/spraay/[batchId]/components/batch-general-section.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/routes/spraay/[batchId]/components/batch-items-section.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/routes/spraay/[batchId]/components/batch-timeline-section.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/routes/spraay/[batchId]/components/batch-transaction-section.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/routes/spraay/[batchId]/page.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/routes/spraay/page.tsx",
+          "type": "registry:admin"
+        },
+        {
+          "path": "spraay-payout/admin/spraay-permissions.d.ts",
+          "type": "registry:admin"
+        }
+      ],
+      "categories": [
+        "payout",
+        "module",
+        "api",
+        "admin"
+      ]
+    }
+  ]
+}
